@@ -1,0 +1,421 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Batch evaluation pipeline for the Solution Evaluator. An Excel file uploaded
+  to S3 starts a Step Functions workflow that reads the file, scores the
+  answers with Gemini in batches, and writes a results Excel file back to S3.
+
+# ---------------------------------------------------------------------------
+# Details fetched from the existing Lambda (solution-evaluator-prod-evaluate)
+# on 23 Nov 2026 with "aws lambda get-function-configuration":
+#
+#   Function ARN : arn:aws:lambda:us-east-1:133528580579:function:solution-evaluator-prod-evaluate
+#   Role         : arn:aws:iam::133528580579:role/solution-evaluator-prod-us-east-1-lambdaRole
+#   Layer        : arn:aws:lambda:us-east-1:133528580579:layer:python-deps:6
+#   Runtime      : python3.10
+#   Handler      : handler.evaluate
+#   Timeout      : 30 seconds
+#   Memory       : 1024 MB
+#   Environment  : GOOGLE_API_KEY
+#
+# That Lambda is already managed by the Serverless Framework stack
+# "solution-evaluator-prod", so this template does not create it again.
+# The new batch Lambda below reuses its layer, runtime, memory and API key
+# setting, so both evaluate answers in the same way.
+# ---------------------------------------------------------------------------
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, prod]
+    Description: Deployment stage. Used in every resource name.
+
+  ExistingPythonDependenciesLayerArn:
+    Type: String
+    Default: arn:aws:lambda:us-east-1:133528580579:layer:python-deps:6
+    Description: Layer used by the existing evaluate Lambda (Gemini library).
+
+  GoogleApiKey:
+    Type: String
+    NoEcho: true
+    Description: >-
+      Gemini API key. Typed in at deploy time and never saved in the repo.
+      Use the same key as the existing evaluate Lambda.
+
+  GeminiModelName:
+    Type: String
+    Default: gemini-3.5-flash-lite
+    Description: Gemini model. Same as the existing evaluate Lambda.
+
+  BatchSize:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 50
+    Description: Number of Excel rows sent to Gemini in one request.
+
+  MaxConcurrentBatches:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 10
+    Description: Batches evaluated at the same time. Keep at 1 on the free tier.
+
+  WaitSecondsBetweenBatches:
+    Type: Number
+    Default: 6
+    MinValue: 0
+    MaxValue: 60
+    Description: Pause after each batch, to stay under 10 requests per minute.
+
+  LambdaCodeBucketName:
+    Type: String
+    Description: Existing S3 bucket that holds the zipped Lambda code.
+
+  ParseCandidateSheetCodeKey:
+    Type: String
+    Default: batch-pipeline/parse_candidate_sheet.zip
+    Description: S3 key of the parse Lambda zip (must include openpyxl).
+
+  EvaluateSolutionBatchCodeKey:
+    Type: String
+    Default: batch-pipeline/evaluate_solution_batch.zip
+    Description: S3 key of the evaluate Lambda zip.
+
+  WriteEvaluationResultsCodeKey:
+    Type: String
+    Default: batch-pipeline/write_evaluation_results.zip
+    Description: S3 key of the write-results Lambda zip (must include openpyxl).
+
+Resources:
+  # -------------------------------------------------------------------------
+  # Storage: one bucket with three folders.
+  #   input/   recruiter uploads the candidates Excel here
+  #   work/    temporary batch files, deleted after 7 days
+  #   output/  the results Excel is written here
+  # -------------------------------------------------------------------------
+  BatchEvaluationBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub solution-evaluator-batch-${Environment}-${AWS::AccountId}
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteTemporaryBatchFiles
+            Status: Enabled
+            Prefix: work/
+            ExpirationInDays: 7
+
+  # -------------------------------------------------------------------------
+  # Permissions for the three pipeline Lambdas: write logs, and read and
+  # write files in the pipeline bucket only.
+  # -------------------------------------------------------------------------
+  BatchPipelineLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub solution-evaluator-${Environment}-batch-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ReadAndWritePipelineBucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub ${BatchEvaluationBucket.Arn}/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt BatchEvaluationBucket.Arn
+
+  # -------------------------------------------------------------------------
+  # Step 1: read the Excel and split the rows into batches.
+  # -------------------------------------------------------------------------
+  ParseCandidateSheetFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub solution-evaluator-${Environment}-parse-candidate-sheet
+      Description: Reads the uploaded Excel and splits its rows into batches.
+      Runtime: python3.10
+      Handler: parse_candidate_sheet.handler
+      Role: !GetAtt BatchPipelineLambdaRole.Arn
+      Timeout: 120
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref LambdaCodeBucketName
+        S3Key: !Ref ParseCandidateSheetCodeKey
+      Environment:
+        Variables:
+          BATCH_SIZE: !Ref BatchSize
+
+  # -------------------------------------------------------------------------
+  # Step 2: score one batch of answers with Gemini.
+  # Same runtime, memory, layer and API key setting as the existing Lambda.
+  # The timeout is longer because one request now carries a whole batch.
+  # -------------------------------------------------------------------------
+  EvaluateSolutionBatchFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub solution-evaluator-${Environment}-evaluate-batch
+      Description: Sends one batch of answers to Gemini and saves the scores.
+      Runtime: python3.10
+      Handler: evaluate_solution_batch.handler
+      Role: !GetAtt BatchPipelineLambdaRole.Arn
+      Timeout: 120
+      MemorySize: 1024
+      Layers:
+        - !Ref ExistingPythonDependenciesLayerArn
+      Code:
+        S3Bucket: !Ref LambdaCodeBucketName
+        S3Key: !Ref EvaluateSolutionBatchCodeKey
+      Environment:
+        Variables:
+          GOOGLE_API_KEY: !Ref GoogleApiKey
+          GEMINI_MODEL_NAME: !Ref GeminiModelName
+
+  # -------------------------------------------------------------------------
+  # Step 3: collect all scores and write the results Excel.
+  # -------------------------------------------------------------------------
+  WriteEvaluationResultsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub solution-evaluator-${Environment}-write-evaluation-results
+      Description: Collects all batch results and writes the output Excel.
+      Runtime: python3.10
+      Handler: write_evaluation_results.handler
+      Role: !GetAtt BatchPipelineLambdaRole.Arn
+      Timeout: 120
+      MemorySize: 512
+      Code:
+        S3Bucket: !Ref LambdaCodeBucketName
+        S3Key: !Ref WriteEvaluationResultsCodeKey
+
+  # -------------------------------------------------------------------------
+  # Permission for the workflow to run the three Lambdas.
+  # -------------------------------------------------------------------------
+  BatchPipelineStateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub solution-evaluator-${Environment}-batch-workflow-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokePipelineLambdas
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt ParseCandidateSheetFunction.Arn
+                  - !GetAtt EvaluateSolutionBatchFunction.Arn
+                  - !GetAtt WriteEvaluationResultsFunction.Arn
+
+  # -------------------------------------------------------------------------
+  # The workflow: parse, evaluate every batch, write results.
+  # A failed batch is retried. If it still fails it is marked "failed" and
+  # the other batches carry on.
+  # -------------------------------------------------------------------------
+  BatchPipelineStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: !Sub solution-evaluator-${Environment}-batch-pipeline
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt BatchPipelineStateMachineRole.Arn
+      DefinitionString: !Sub |
+        {
+          "Comment": "Batch evaluation pipeline for the Solution Evaluator",
+          "StartAt": "ParseCandidateSheet",
+          "States": {
+            "ParseCandidateSheet": {
+              "Type": "Task",
+              "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${ParseCandidateSheetFunction.Arn}",
+                "Payload": {
+                  "bucket.$": "$.detail.bucket.name",
+                  "key.$": "$.detail.object.key"
+                }
+              },
+              "ResultSelector": {
+                "run_prefix.$": "$.Payload.run_prefix",
+                "batch_keys.$": "$.Payload.batch_keys"
+              },
+              "ResultPath": "$.parsed",
+              "Retry": [
+                {
+                  "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "EvaluateAllBatches"
+            },
+            "EvaluateAllBatches": {
+              "Type": "Map",
+              "ItemsPath": "$.parsed.batch_keys",
+              "MaxConcurrency": ${MaxConcurrentBatches},
+              "ItemSelector": {
+                "bucket.$": "$.detail.bucket.name",
+                "batch_key.$": "$$.Map.Item.Value"
+              },
+              "ItemProcessor": {
+                "ProcessorConfig": { "Mode": "INLINE" },
+                "StartAt": "EvaluateBatch",
+                "States": {
+                  "EvaluateBatch": {
+                    "Type": "Task",
+                    "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+                    "Parameters": {
+                      "FunctionName": "${EvaluateSolutionBatchFunction.Arn}",
+                      "Payload.$": "$"
+                    },
+                    "OutputPath": "$.Payload",
+                    "Retry": [
+                      {
+                        "ErrorEquals": ["States.ALL"],
+                        "IntervalSeconds": 15,
+                        "MaxAttempts": 3,
+                        "BackoffRate": 2
+                      }
+                    ],
+                    "Catch": [
+                      {
+                        "ErrorEquals": ["States.ALL"],
+                        "ResultPath": "$.error",
+                        "Next": "MarkBatchFailed"
+                      }
+                    ],
+                    "Next": "WaitForRateLimit"
+                  },
+                  "MarkBatchFailed": {
+                    "Type": "Pass",
+                    "Parameters": {
+                      "batch_key.$": "$.batch_key",
+                      "status": "failed"
+                    },
+                    "Next": "WaitForRateLimit"
+                  },
+                  "WaitForRateLimit": {
+                    "Type": "Wait",
+                    "Seconds": ${WaitSecondsBetweenBatches},
+                    "End": true
+                  }
+                }
+              },
+              "ResultPath": "$.batch_results",
+              "Next": "WriteEvaluationResults"
+            },
+            "WriteEvaluationResults": {
+              "Type": "Task",
+              "Resource": "arn:${AWS::Partition}:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${WriteEvaluationResultsFunction.Arn}",
+                "Payload": {
+                  "bucket.$": "$.detail.bucket.name",
+                  "input_key.$": "$.detail.object.key",
+                  "run_prefix.$": "$.parsed.run_prefix",
+                  "batch_results.$": "$.batch_results"
+                }
+              },
+              "OutputPath": "$.Payload",
+              "Retry": [
+                {
+                  "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+
+  # -------------------------------------------------------------------------
+  # Trigger: start the workflow when an .xlsx file lands in input/.
+  # -------------------------------------------------------------------------
+  StartPipelineOnUploadRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub solution-evaluator-${Environment}-batch-trigger-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartBatchPipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref BatchPipelineStateMachine
+
+  StartPipelineOnUploadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub solution-evaluator-${Environment}-batch-start-on-upload
+      Description: Starts the batch pipeline when an Excel file is uploaded to input/.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - Object Created
+        detail:
+          bucket:
+            name:
+              - !Ref BatchEvaluationBucket
+          object:
+            key:
+              - wildcard: input/*.xlsx
+      Targets:
+        - Id: BatchPipelineStateMachine
+          Arn: !Ref BatchPipelineStateMachine
+          RoleArn: !GetAtt StartPipelineOnUploadRole.Arn
+
+Outputs:
+  BatchEvaluationBucketName:
+    Description: Bucket used by the pipeline.
+    Value: !Ref BatchEvaluationBucket
+  InputFolder:
+    Description: Upload the candidates Excel here to start a run.
+    Value: !Sub s3://${BatchEvaluationBucket}/input/
+  OutputFolder:
+    Description: The results Excel is written here.
+    Value: !Sub s3://${BatchEvaluationBucket}/output/
+  BatchPipelineStateMachineArn:
+    Description: The Step Functions workflow.
+    Value: !Ref BatchPipelineStateMachine
