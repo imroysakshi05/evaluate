@@ -1,0 +1,20 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets
+.env
+
+# Node and Serverless build output
+node_modules/
+.serverless/
+
+# macOS
+.DS_Store
+
+# Results workbooks hold candidate names and emails
+*-evaluated.xlsx
+~$*.xlsx

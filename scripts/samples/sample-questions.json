@@ -1,4 +1,4 @@
 {
-  "Answer 1": "Write a Python function that reverses a string.",
-  "Answer 2": "Explain the difference between a list and a tuple in Python."
+  "Q1": "Largest Number\nGiven a list of n integers, print the largest one.\nInput:\nThe first line contains the integer n.\nThe second line contains n integers separated by spaces.\nOutput:\nPrint a single integer, the largest value in the list.\nConstraints:\n1 <= n <= 100000\n-1000000000 <= value <= 1000000000",
+  "Q2": "Count the Vowels\nGiven a line of text, count how many of its letters are vowels (a, e, i, o, u). Upper and lower case both count.\nInput:\nA single line of text.\nOutput:\nPrint a single integer, the number of vowels.\nConstraints:\n1 <= length of the text <= 100000"
 }
